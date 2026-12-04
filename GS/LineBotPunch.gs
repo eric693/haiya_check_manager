@@ -1128,11 +1128,15 @@ function clearPunchIntent_(userId) {
 function isDuplicatePunch_(userId, punchType) {
   try {
     const sheet = SpreadsheetApp.getActive().getSheetByName(SHEET_ATTENDANCE);
-    const values = sheet.getDataRange().getValues();
+    // ⚡ 只需要最後幾筆，不要整表 getDataRange()
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 2) return false;
+    const startRow = Math.max(2, lastRow - 10);
+    const values = sheet.getRange(startRow, 1, lastRow - startRow + 1, 5).getValues();
     const now = new Date().getTime();
     
     // 檢查最近 1 分鐘內的記錄
-    for (let i = values.length - 1; i >= 1; i--) {
+    for (let i = values.length - 1; i >= 0; i--) {
       const recordTime = new Date(values[i][0]).getTime();
       const recordUserId = values[i][1];
       const recordType = values[i][4];
@@ -1145,8 +1149,6 @@ function isDuplicatePunch_(userId, punchType) {
         return true;
       }
       
-      // 只檢查最近 10 筆記錄即可
-      if (values.length - i > 10) break;
     }
     
     return false;
@@ -1277,13 +1279,15 @@ function determinePunchType(userId) {
   try {
     const today = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd');
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_ATTENDANCE);
-    const values = sheet.getDataRange().getValues();
+    // ⚡ 今天的紀錄一定在表尾，只讀尾端
+    const values = readAttendanceTail_(sheet);
     
     // 查找今天的打卡記錄
     let hasPunchIn = false;
     let hasPunchOut = false;
     
-    for (let i = 1; i < values.length; i++) {
+    for (let i = 0; i < values.length; i++) {
+      if (!values[i][0]) continue;
       const recordDate = Utilities.formatDate(new Date(values[i][0]), 'Asia/Taipei', 'yyyy-MM-dd');
       const recordUserId = values[i][1];
       const recordType = values[i][4];

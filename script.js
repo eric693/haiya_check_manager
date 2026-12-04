@@ -2529,6 +2529,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 
                 // 初始化生物辨識（背景執行）
                 initBiometricPunch();
+
+                // ⚡ 預先載入打卡模式設定，按下打卡時就不用再等一趟
+                getPunchSettingsCached().catch(() => {});
                 
             } else {
                 showNotification(t("ERROR_LOGIN_FAILED", { msg: res.msg || t("UNKNOWN_ERROR") }), "error");
@@ -4272,6 +4275,60 @@ function resetBiometric() {
 /**
      * 執行打卡
      */
+// ⚡ 打卡模式設定很少變動，快取在記憶體，避免每次打卡都多跑一趟 Apps Script
+const PUNCH_SETTINGS_TTL_MS = 5 * 60 * 1000;
+let _punchSettingsCache = null; // { data, at }
+
+async function getPunchSettingsCached() {
+    if (_punchSettingsCache && Date.now() - _punchSettingsCache.at < PUNCH_SETTINGS_TTL_MS) {
+        return _punchSettingsCache.data;
+    }
+    // 不顯示全畫面 loading（打卡按鈕本身已有處理中狀態，登入後預載也不該擋畫面）
+    const res = await callApifetch('getPunchSettings', 'punch-settings-loading');
+    if (res && res.ok) _punchSettingsCache = { data: res, at: Date.now() };
+    return res;
+}
+
+// ⚡ 定位參數：原本未設 timeout（預設無限等待），手機訊號差時會一直轉圈
+const PUNCH_GEO_OPTIONS = { enableHighAccuracy: false, timeout: 15000, maximumAge: 30000 };
+
+// 上班打卡的排班提醒：只是提示，不阻塞打卡流程（背景查詢）
+function checkShiftReminderInBackground() {
+    const userId = localStorage.getItem('sessionUserId');
+    const today = getTodayStr();
+    const now = new Date();
+    const currentTime = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
+
+    callApifetch(`getEmployeeShiftForDate&employeeId=${userId}&date=${today}`, 'shift-bg-loading')
+        .then(shiftRes => {
+            if (!(shiftRes.ok && shiftRes.hasShift)) return;
+            const shift = shiftRes.data;
+            showNotification(
+                t('SHIFT_INFO_NOTIFICATION', {
+                    shiftType: shift.shiftType,
+                    startTime: shift.startTime,
+                    endTime: shift.endTime
+                }) || `今日排班：${shift.shiftType} (${shift.startTime}-${shift.endTime})`,
+                'info'
+            );
+            if (shift.startTime) {
+                const timeDiff = getTimeDifference(currentTime, shift.startTime);
+                if (timeDiff < -30) {
+                    showNotification(
+                        t('EARLY_PUNCH_WARNING') || `注意：您的排班時間是 ${shift.startTime}，目前提前超過 30 分鐘打卡。`,
+                        'warning'
+                    );
+                } else if (timeDiff > 30) {
+                    showNotification(
+                        t('LATE_PUNCH_WARNING') || `注意：您的排班時間是 ${shift.startTime}，目前已遲到超過 30 分鐘。`,
+                        'warning'
+                    );
+                }
+            }
+        })
+        .catch(error => console.error('檢查排班失敗:', error));
+}
+
 async function doPunch(type) {
 
     // 🔒 防止重複提交
@@ -4290,59 +4347,16 @@ async function doPunch(type) {
 
     generalButtonState(button, 'processing', loadingText);
     
-    // ==================== 上班打卡前檢查排班 ====================
+    // ==================== 上班打卡排班提醒（背景，不阻塞） ====================
     if (type === '上班') {
-        try {
-            const userId = localStorage.getItem('sessionUserId');
-            const today = getTodayStr();
-
-            const now = new Date();
-            const currentTime = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
-
-            const shiftRes = await callApifetch(`getEmployeeShiftForDate&employeeId=${userId}&date=${today}`);
-            
-            if (shiftRes.ok && shiftRes.hasShift) {
-                const shift = shiftRes.data;
-                
-                showNotification(
-                    t('SHIFT_INFO_NOTIFICATION', {
-                        shiftType: shift.shiftType,
-                        startTime: shift.startTime,
-                        endTime: shift.endTime
-                    }) || `今日排班：${shift.shiftType} (${shift.startTime}-${shift.endTime})`,
-                    'info'
-                );
-                
-                // const now = new Date();
-                // const currentTime = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
-                
-                if (shift.startTime) {
-                    const timeDiff = getTimeDifference(currentTime, shift.startTime);
-                    
-                    if (timeDiff < -30) {
-                        showNotification(
-                            t('EARLY_PUNCH_WARNING') || `注意：您的排班時間是 ${shift.startTime}，目前提前超過 30 分鐘打卡。`,
-                            'warning'
-                        );
-                    }
-                    else if (timeDiff > 30) {
-                        showNotification(
-                            t('LATE_PUNCH_WARNING') || `注意：您的排班時間是 ${shift.startTime}，目前已遲到超過 30 分鐘。`,
-                            'warning'
-                        );
-                    }
-                }
-            }
-        } catch (error) {
-            console.error('檢查排班失敗:', error);
-        }
+        checkShiftReminderInBackground();
     }
     
     // 取得打卡模式設定
     let punchSettings = null;
     try {
-        const settingsRes = await callApifetch('getPunchSettings');
-        if (settingsRes.ok) punchSettings = settingsRes;
+        const settingsRes = await getPunchSettingsCached();
+        if (settingsRes && settingsRes.ok) punchSettings = settingsRes;
     } catch (e) {
         console.warn('無法取得打卡設定，使用預設 GPS 模式');
     }
@@ -4404,7 +4418,7 @@ async function doPunch(type) {
         showNotification(t("ERROR_GEOLOCATION", { msg: err.message }), "error");
         generalButtonState(button, 'idle');
         _isPunching = false;
-    });
+    }, PUNCH_GEO_OPTIONS);
 }
 
 /**
@@ -4532,7 +4546,7 @@ async function doPunchGps(type) {
         showNotification('定位失敗：' + err.message, 'error');
         if (button) generalButtonState(button, 'idle');
         _isPunching = false;
-    });
+    }, PUNCH_GEO_OPTIONS);
 }
 
 /**
@@ -4547,7 +4561,11 @@ async function doWifiPunch(type, ssid) {
     try {
         let clientIp = '';
         try {
-            const ipRes = await fetch('https://api.ipify.org?format=json');
+            // ⚡ 最多等 3 秒：部分網路連不到 ipify，原本會卡到瀏覽器逾時
+            const ipCtrl = new AbortController();
+            const ipTimer = setTimeout(() => ipCtrl.abort(), 3000);
+            const ipRes = await fetch('https://api.ipify.org?format=json', { signal: ipCtrl.signal })
+                .finally(() => clearTimeout(ipTimer));
             const ipData = await ipRes.json();
             clientIp = ipData.ip || '';
         } catch (_) { /* ignore — IP verification is optional */ }
@@ -6102,6 +6120,7 @@ function setupPunchModeButtons(token) {
             try {
                 const res = await callApifetch(`setPunchMode&${params.toString()}`);
                 if (res.ok) {
+                    _punchSettingsCache = null;
                     renderPunchModeButtons(mode);
                     showNotification('打卡模式已更新', 'success');
                 } else {
@@ -6158,6 +6177,7 @@ function setupAddWifiLocation(token) {
         try {
             const res = await callApifetch(`addWifiLocation&${params.toString()}`);
             if (res.ok) {
+                _punchSettingsCache = null;
                 showNotification('已新增 WiFi 地點', 'success');
                 document.getElementById('wifi-loc-name').value = '';
                 document.getElementById('wifi-loc-ssid').value = '';
@@ -6181,6 +6201,7 @@ async function deleteWifiLocationAdmin(rowIndex) {
     try {
         const res = await callApifetch(`deleteWifiLocation&${params.toString()}`);
         if (res.ok) {
+            _punchSettingsCache = null;
             showNotification('已刪除', 'success');
             await refreshWifiLocationsList(token);
         } else {

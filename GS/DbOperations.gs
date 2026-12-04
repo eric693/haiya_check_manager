@@ -527,6 +527,32 @@ function testCheckSession() {
 // ==================== 打卡功能 ====================
 
 /**
+ * ⚡ 只讀打卡紀錄表尾端最後 ATTENDANCE_SCAN_TAIL_ROWS 列的 A~H 欄。
+ *    打卡紀錄依時間往下追加，今天的資料一定在表尾，不需整表 getDataRange()。
+ */
+function readAttendanceTail_(sh) {
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return [];
+  const startRow = Math.max(2, lastRow - ATTENDANCE_SCAN_TAIL_ROWS + 1);
+  return sh.getRange(startRow, 1, lastRow - startRow + 1, 8).getValues();
+}
+
+/**
+ * 取得打卡寫入鎖（避免連點／多裝置同時打卡寫入兩筆）
+ * @returns {Lock|null} 取不到鎖時回傳 null
+ */
+function acquirePunchLock_() {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+    return lock;
+  } catch (e) {
+    Logger.log('⚠️ 取得鎖失敗: ' + e.message);
+    return null;
+  }
+}
+
+/**
  * 打卡功能（加入防重複：同一天同類型只能打一次）
  */
 function punch(sessionToken, type, lat, lng, note) {

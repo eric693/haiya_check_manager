@@ -239,44 +239,53 @@ function punchWifi(sessionToken, type, ssid, clientIp) {
       return { ok: false, code: 'ERR_IP_NOT_ALLOWED', msg: ipCheck.reason };
     }
 
-    // 防重複打卡
+    // 防重複打卡（⚡ 只讀表尾，原本 getDataRange() 讀整張歷史打卡表，表越大越慢）
     const sh = SpreadsheetApp.getActive().getSheetByName(SHEET_ATTENDANCE);
     const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
-    const attendanceValues = sh.getDataRange().getValues();
 
-    for (let i = 1; i < attendanceValues.length; i++) {
-      const row = attendanceValues[i];
-      if (!row[0]) continue;
-      const rowDate   = Utilities.formatDate(new Date(row[0]), Session.getScriptTimeZone(), 'yyyy-MM-dd');
-      const rowUserId = String(row[1]).trim();
-      const rowType   = String(row[4]).trim();
-      const rowNote   = String(row[7] || '').trim();
-      if (rowNote === '補打卡') continue;
-      if (rowDate === today && rowUserId === user.userId && rowType === type) {
-        return { ok: false, code: 'ERR_DUPLICATE_PUNCH', msg: '今天已打過' + type + '卡，請勿重複打卡' };
+    const lock = acquirePunchLock_();
+    if (!lock) return { ok: false, code: 'ERR_BUSY', msg: '系統忙碌中，請稍後再試一次' };
+
+    try {
+      const attendanceValues = readAttendanceTail_(sh);
+      for (let i = 0; i < attendanceValues.length; i++) {
+        const row = attendanceValues[i];
+        if (!row[0]) continue;
+        const rowDate   = Utilities.formatDate(new Date(row[0]), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+        if (rowDate !== today) continue;
+        const rowUserId = String(row[1]).trim();
+        const rowType   = String(row[4]).trim();
+        const rowNote   = String(row[7] || '').trim();
+        if (rowNote === '補打卡') continue;
+        if (rowUserId === user.userId && rowType === type) {
+          return { ok: false, code: 'ERR_DUPLICATE_PUNCH', msg: '今天已打過' + type + '卡，請勿重複打卡' };
+        }
       }
+
+      // 寫入打卡記錄
+      const now  = new Date();
+      const time = Utilities.formatDate(now, 'Asia/Taipei', 'HH:mm:ss');
+      const ipTag = clientIp ? ' [IP:' + clientIp.trim() + ']' : '';
+      const newRow = [
+        now,
+        user.userId,
+        user.dept,
+        user.name,
+        type,
+        'WiFi:' + ssid + ipTag,
+        matchedLocation.name,
+        'WiFi打卡',
+        '',
+        'Web App'
+      ];
+      sh.getRange(sh.getLastRow() + 1, 1, 1, newRow.length).setValues([newRow]);
+      SpreadsheetApp.flush();
+
+      Logger.log('✅ WiFi打卡成功: ' + user.name + ' - ' + type + ' @ ' + matchedLocation.name);
+      return { ok: true, code: 'PUNCH_SUCCESS', params: { type: type }, time: time, location: matchedLocation.name };
+    } finally {
+      lock.releaseLock();
     }
-
-    // 寫入打卡記錄
-    const now  = new Date();
-    const time = Utilities.formatDate(now, 'Asia/Taipei', 'HH:mm:ss');
-    const ipTag = clientIp ? ' [IP:' + clientIp.trim() + ']' : '';
-    const newRow = [
-      now,
-      user.userId,
-      user.dept,
-      user.name,
-      type,
-      'WiFi:' + ssid + ipTag,
-      matchedLocation.name,
-      'WiFi打卡',
-      '',
-      'Web App'
-    ];
-    sh.getRange(sh.getLastRow() + 1, 1, 1, newRow.length).setValues([newRow]);
-
-    Logger.log('✅ WiFi打卡成功: ' + user.name + ' - ' + type + ' @ ' + matchedLocation.name);
-    return { ok: true, code: 'PUNCH_SUCCESS', params: { type: type }, time: time, location: matchedLocation.name };
   } catch (error) {
     Logger.log('❌ punchWifi 錯誤: ' + error);
     return { ok: false, code: 'ERR_INTERNAL', msg: error.message };
@@ -314,42 +323,51 @@ function punchWifiByLineUserId(userId, type, ssid) {
       Logger.log('⚠️ LINE WiFi打卡：此地點設有 IP 限制，LINE 無法驗證 IP，允許通過（SSID 已驗證）');
     }
 
-    // 防重複打卡
+    // 防重複打卡（⚡ 只讀表尾）
     const sh  = SpreadsheetApp.getActive().getSheetByName(SHEET_ATTENDANCE);
     const now = new Date();
     const today = Utilities.formatDate(now, 'Asia/Taipei', 'yyyy-MM-dd');
-    const attendanceValues = sh.getDataRange().getValues();
 
-    for (let i = 1; i < attendanceValues.length; i++) {
-      const row = attendanceValues[i];
-      if (!row[0]) continue;
-      const rowDate   = Utilities.formatDate(new Date(row[0]), 'Asia/Taipei', 'yyyy-MM-dd');
-      const rowUserId = String(row[1]).trim();
-      const rowType   = String(row[4]).trim();
-      const rowNote   = String(row[7] || '').trim();
-      if (rowNote === '補打卡') continue;
-      if (rowDate === today && rowUserId === userId && rowType === type) {
-        return { success: false, msg: '今天已打過' + type + '卡，請勿重複打卡' };
+    const lock = acquirePunchLock_();
+    if (!lock) return { success: false, msg: '系統忙碌中，請稍後再試一次' };
+
+    try {
+      const attendanceValues = readAttendanceTail_(sh);
+      for (let i = 0; i < attendanceValues.length; i++) {
+        const row = attendanceValues[i];
+        if (!row[0]) continue;
+        const rowDate   = Utilities.formatDate(new Date(row[0]), 'Asia/Taipei', 'yyyy-MM-dd');
+        if (rowDate !== today) continue;
+        const rowUserId = String(row[1]).trim();
+        const rowType   = String(row[4]).trim();
+        const rowNote   = String(row[7] || '').trim();
+        if (rowNote === '補打卡') continue;
+        if (rowUserId === userId && rowType === type) {
+          return { success: false, msg: '今天已打過' + type + '卡，請勿重複打卡' };
+        }
       }
+
+      const time = Utilities.formatDate(now, 'Asia/Taipei', 'HH:mm:ss');
+      const newRow = [
+        now,
+        userId,
+        employee.dept,
+        employee.name,
+        type,
+        'WiFi:' + ssid,
+        matchedLocation.name,
+        'LINE Bot - WiFi打卡',
+        '',
+        'LINE Official Account'
+      ];
+      sh.getRange(sh.getLastRow() + 1, 1, 1, newRow.length).setValues([newRow]);
+      SpreadsheetApp.flush();
+
+      Logger.log('✅ LINE WiFi打卡成功: ' + employee.name + ' - ' + type);
+      return { success: true, time: time, locationName: matchedLocation.name };
+    } finally {
+      lock.releaseLock();
     }
-
-    const time = Utilities.formatDate(now, 'Asia/Taipei', 'HH:mm:ss');
-    const newRow = [
-      now,
-      userId,
-      employee.dept,
-      employee.name,
-      type,
-      'WiFi:' + ssid,
-      matchedLocation.name,
-      'LINE Bot - WiFi打卡',
-      '',
-      'LINE Official Account'
-    ];
-    sh.getRange(sh.getLastRow() + 1, 1, 1, newRow.length).setValues([newRow]);
-
-    Logger.log('✅ LINE WiFi打卡成功: ' + employee.name + ' - ' + type);
-    return { success: true, time: time, locationName: matchedLocation.name };
   } catch (error) {
     Logger.log('❌ punchWifiByLineUserId 錯誤: ' + error);
     return { success: false, msg: error.message };
