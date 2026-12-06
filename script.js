@@ -2326,22 +2326,26 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         _isLoadingAdminView = true;
 
-        // 依序執行，每一批之間讓出主執行緒，避免同時打爆後端
+        // ⚡ 原本 9 個區塊依序執行，每支 API 約 2~3 秒，全部跑完要 20~30 秒，
+        //    排在後面的「員工清單」要等十幾秒才出現（畫面一直顯示 0）。
+        //    改為最多同時 3 支並行（實測後端並發 15 支仍維持 2~3 秒），員工清單排第一。
         const steps = [
+            ['員工清單', loadAllUsers],
             ['待審核補打卡', fetchAndRenderReviewRequests],
             ['待審核加班', loadPendingOvertimeRequests],
             ['待審核請假', loadPendingLeaveRequests],
             ['待審核工作日誌', loadPendingWorklogs],
             ['公告', displayAdminAnnouncements],
-            ['員工清單', loadAllUsers],
             ['統計分析', initAdminAnalysis],
             ['打卡模式設定', initPunchModeSettings],
             ['觸發器狀態', checkTriggerStatus]
-        ];
+        ].filter(([, fn]) => typeof fn === 'function');
 
-        try {
-            for (const [label, fn] of steps) {
-                if (typeof fn !== 'function') continue;
+        const ADMIN_LOAD_CONCURRENCY = 3;
+        let next = 0;
+        const worker = async () => {
+            while (next < steps.length) {
+                const [label, fn] = steps[next++];
                 try {
                     await fn();
                 } catch (err) {
@@ -2349,6 +2353,10 @@ document.addEventListener('DOMContentLoaded', async () => {
                     console.error(`管理員資料載入失敗（${label}）:`, err);
                 }
             }
+        };
+
+        try {
+            await Promise.all(Array.from({ length: ADMIN_LOAD_CONCURRENCY }, worker));
         } finally {
             _isLoadingAdminView = false;
         }
